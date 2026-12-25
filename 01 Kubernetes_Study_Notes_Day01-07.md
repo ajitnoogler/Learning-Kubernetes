@@ -213,6 +213,9 @@ flowchart TD
         +-------------------------------+
 ```
 
+<img width="839" height="700" alt="image" src="https://github.com/user-attachments/assets/f210651d-ee12-49b8-9214-05e15f3fafee" />
+
+
 ### Active Recall
 
 1. A Deployment wants 3 Pods but only 2 exist. Who notices?
