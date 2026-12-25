@@ -2,8 +2,8 @@
 
 #!/bin/bash
 
-KUBERNETES_VERSION=v1.35
-CRIO_VERSION=v1.35
+KUBERNETES_VERSION=v1.36
+CRIO_VERSION=v1.36
 
 sudo swapoff -a
 sudo sed -e '/swap/s/^/#/g' -i /etc/fstab
