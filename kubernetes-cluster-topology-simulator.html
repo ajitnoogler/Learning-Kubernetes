@@ -1,0 +1,923 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Kubernetes Cluster Network Topology &amp; Traffic Simulator</title>
+<style>
+  :root {
+    --bg-main: #060d1f;
+    --bg-panel: #0c1833;
+    --bg-card: #112247;
+    --bg-card-hover: #172d5e;
+    --border-subtle: #1e3a6e;
+    --cyan: #06b6d4;
+    --cyan-bright: #38bdf8;
+    --teal: #2dd4bf;
+    --teal-dark: #0d9488;
+    --amber: #f59e0b;
+    --text-main: #f1f5f9;
+    --text-muted: #94a3b8;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background-color: var(--bg-main);
+    color: var(--text-main);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  header {
+    background: linear-gradient(90deg, #09152e 0%, #0f2447 100%);
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 16px 24px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand h1 {
+    font-size: 1.25rem;
+    background: linear-gradient(90deg, var(--cyan-bright), var(--teal));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    font-weight: 700;
+  }
+
+  .brand p {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    background: var(--bg-panel);
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+  }
+
+  .control-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .control-group label {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--teal);
+    font-weight: 600;
+  }
+
+  select {
+    background-color: var(--bg-card);
+    color: var(--text-main);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 0.85rem;
+    outline: none;
+    cursor: pointer;
+    min-width: 210px;
+  }
+
+  select:focus {
+    border-color: var(--cyan);
+  }
+
+  button.btn-swap {
+    background: var(--bg-card);
+    color: var(--cyan-bright);
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 7px 12px;
+    font-size: 0.85rem;
+    cursor: pointer;
+    margin-top: 14px;
+    transition: all 0.2s;
+  }
+
+  button.btn-swap:hover {
+    background: var(--bg-card-hover);
+    border-color: var(--cyan);
+  }
+
+  main {
+    display: grid;
+    grid-template-columns: 1fr 370px;
+    gap: 18px;
+    padding: 18px 24px;
+    flex: 1;
+  }
+
+  @media (max-width: 1100px) {
+    main {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .canvas-panel {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .legend-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+  }
+
+  svg#topoSvg {
+    width: 100%;
+    height: auto;
+    max-height: 580px;
+    background: radial-gradient(circle at 50% 40%, #0d1d3d 0%, #071024 100%);
+    border-radius: 8px;
+    border: 1px solid #162c54;
+  }
+
+  .svg-node-box {
+    transition: stroke 0.25s, filter 0.25s;
+    cursor: pointer;
+  }
+
+  .svg-node-box:hover {
+    stroke: var(--teal);
+  }
+
+  .svg-pod-box {
+    cursor: pointer;
+    transition: all 0.25s;
+  }
+
+  .svg-pod-box:hover {
+    filter: brightness(1.2);
+  }
+
+  .packet-anim {
+    stroke-dasharray: 8 6;
+    animation: flowDash 1s linear infinite;
+  }
+
+  @keyframes flowDash {
+    to {
+      stroke-dashoffset: -28;
+    }
+  }
+
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    padding: 16px;
+  }
+
+  .card h2 {
+    font-size: 0.9rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--cyan-bright);
+    margin-bottom: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .flow-badge {
+    font-size: 0.72rem;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-weight: 700;
+  }
+
+  .badge-ew-local {
+    background: rgba(6, 182, 212, 0.18);
+    color: var(--cyan-bright);
+    border: 1px solid var(--cyan);
+  }
+
+  .badge-ew-ipip {
+    background: rgba(45, 212, 191, 0.18);
+    color: var(--teal);
+    border: 1px solid var(--teal);
+  }
+
+  .badge-ns {
+    background: rgba(245, 158, 11, 0.18);
+    color: #fbbf24;
+    border: 1px solid var(--amber);
+  }
+
+  .hop-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .hop-item {
+    background: var(--bg-card);
+    border-left: 3px solid var(--cyan);
+    padding: 8px 10px;
+    border-radius: 6px;
+    font-size: 0.82rem;
+    line-height: 1.4;
+  }
+
+  .hop-item.ns {
+    border-left-color: var(--amber);
+  }
+
+  .hop-item.ipip {
+    border-left-color: var(--teal);
+  }
+
+  .hop-title {
+    font-weight: 600;
+    color: #fff;
+    margin-bottom: 2px;
+  }
+
+  .hop-sub {
+    color: var(--text-muted);
+    font-family: "Courier New", Courier, monospace;
+    font-size: 0.76rem;
+  }
+
+  .header-box {
+    background: #070e1f;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 10px;
+    font-family: "Courier New", Courier, monospace;
+    font-size: 0.77rem;
+    color: var(--teal);
+    line-height: 1.5;
+  }
+
+  .header-box span.lbl {
+    color: var(--text-muted);
+  }
+
+  .inspect-grid {
+    display: grid;
+    grid-template-columns: 110px 1fr;
+    gap: 6px 8px;
+    font-size: 0.8rem;
+  }
+
+  .inspect-grid .k {
+    color: var(--text-muted);
+  }
+
+  .inspect-grid .v {
+    color: var(--text-main);
+    font-family: "Courier New", Courier, monospace;
+    word-break: break-all;
+  }
+
+  .tip {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>Kubernetes Cluster Network Topology &amp; Traffic Simulator</h1>
+    <p>Calico IPIP Overlay (10.244.0.0/16, MTU 1480) &bull; Underlay (10.0.0.0/24, MTU 1500) &bull; CRI-O / Ubuntu 26.10 arm64</p>
+  </div>
+
+  <div class="controls">
+    <div class="control-group">
+      <label for="srcSelect">Source Endpoint</label>
+      <select id="srcSelect"></select>
+    </div>
+    <button class="btn-swap" id="swapBtn" title="Swap Source and Destination">&#8646; Swap</button>
+    <div class="control-group">
+      <label for="dstSelect">Destination Endpoint</label>
+      <select id="dstSelect"></select>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="canvas-panel">
+    <div class="legend">
+      <div class="legend-item"><span class="dot" style="background:#38bdf8;"></span> Selected Source</div>
+      <div class="legend-item"><span class="dot" style="background:#2dd4bf;"></span> Selected Destination</div>
+      <div class="legend-item"><span class="dot" style="background:#06b6d4;"></span> East-West Flow (Pod-to-Pod)</div>
+      <div class="legend-item"><span class="dot" style="background:#f59e0b;"></span> North-South Flow (External Ingress / NodePort)</div>
+      <div class="legend-item" style="margin-left:auto;">Click any Pod or Node to inspect interfaces</div>
+    </div>
+
+    <svg id="topoSvg" viewBox="0 0 960 540" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+        </marker>
+        <marker id="arrTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf"/>
+        </marker>
+        <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+        </marker>
+      </defs>
+
+      <!-- External Internet / North-South Zone -->
+      <g id="node-external" class="svg-pod-box" onclick="selectEntity('external')">
+        <rect x="330" y="14" width="300" height="58" rx="10" fill="#132549" stroke="#f59e0b" stroke-width="1.5"/>
+        <text x="480" y="37" fill="#fbbf24" font-size="13" font-weight="bold" text-anchor="middle">External User / Internet Client</text>
+        <text x="480" y="55" fill="#cbd5e1" font-size="11" text-anchor="middle">North-South Traffic via NodePort (10.0.0.x:30080)</text>
+      </g>
+
+      <!-- Static Base Links -->
+      <!-- Master to Underlay -->
+      <line x1="170" y1="430" x2="170" y2="480" stroke="#1e3a6e" stroke-width="3"/>
+      <!-- Worker 1 to Underlay -->
+      <line x1="480" y1="430" x2="480" y2="480" stroke="#1e3a6e" stroke-width="3"/>
+      <!-- Worker 2 to Underlay -->
+      <line x1="790" y1="430" x2="790" y2="480" stroke="#1e3a6e" stroke-width="3"/>
+
+      <!-- Underlay Switch / Subnet Bus -->
+      <rect x="40" y="480" width="880" height="42" rx="8" fill="#0d1e3f" stroke="#0284c7" stroke-width="1.5"/>
+      <text x="480" y="505" fill="#38bdf8" font-size="12.5" font-weight="bold" text-anchor="middle">Underlay Network: 10.0.0.0/24 (ens160 &bull; MTU 1500 &bull; Broadcast 10.0.0.255)</text>
+
+      <!-- NODE 1: kuber-master -->
+      <g id="box-master">
+        <rect x="40" y="115" width="260" height="315" rx="10" fill="#0e1c38" stroke="#1e3a6e" stroke-width="2" class="svg-node-box" onclick="inspectNode('kuber-master')"/>
+        <text x="170" y="138" fill="#38bdf8" font-size="13" font-weight="bold" text-anchor="middle">kuber-master (Control Plane)</text>
+        <text x="170" y="154" fill="#94a3b8" font-size="10.5" text-anchor="middle">v1.37.4 &bull; cri-o://1.37.5 &bull; arm64</text>
+
+        <!-- Control Plane Pods -->
+        <g id="pod-apiserver" class="svg-pod-box" onclick="selectEntity('apiserver')">
+          <rect x="56" y="168" width="228" height="44" rx="6" fill="#152a52" stroke="#284b8c" stroke-width="1.5"/>
+          <text x="170" y="187" fill="#f8fafc" font-size="11.5" font-weight="bold" text-anchor="middle">kube-apiserver &amp; etcd</text>
+          <text x="170" y="202" fill="#94a3b8" font-size="10" text-anchor="middle">HostNetwork: 10.0.0.130:6443</text>
+        </g>
+
+        <g id="pod-coredns" class="svg-pod-box" onclick="selectEntity('coredns')">
+          <rect x="56" y="222" width="228" height="44" rx="6" fill="#152a52" stroke="#284b8c" stroke-width="1.5"/>
+          <text x="170" y="241" fill="#f8fafc" font-size="11.5" font-weight="bold" text-anchor="middle">coredns (2 replicas)</text>
+          <text x="170" y="256" fill="#38bdf8" font-size="10" text-anchor="middle">Cluster DNS &bull; kube-system</text>
+        </g>
+
+        <!-- veth interfaces -->
+        <rect x="56" y="280" width="228" height="48" rx="6" fill="#0b2e33" stroke="#0d9488" stroke-width="1"/>
+        <text x="170" y="297" fill="#2dd4bf" font-size="10" font-weight="bold" text-anchor="middle">veth Pairs (MTU 1480)</text>
+        <text x="170" y="311" fill="#cbd5e1" font-size="9.5" font-family="monospace" text-anchor="middle">cali109bbe95aec | cali99e287203d0</text>
+        <text x="170" y="323" fill="#cbd5e1" font-size="9.5" font-family="monospace" text-anchor="middle">calia8ff2878bf9</text>
+
+        <!-- tunl0 -->
+        <rect x="56" y="338" width="228" height="36" rx="6" fill="#10254a" stroke="#06b6d4" stroke-width="1.2"/>
+        <text x="170" y="354" fill="#38bdf8" font-size="10.5" font-weight="bold" text-anchor="middle">tunl0: 10.244.56.192/32</text>
+        <text x="170" y="367" fill="#94a3b8" font-size="9.5" text-anchor="middle">Calico IPIP Tunnel (MTU 1480)</text>
+
+        <!-- ens160 -->
+        <rect x="56" y="382" width="228" height="36" rx="6" fill="#132952" stroke="#38bdf8" stroke-width="1.2"/>
+        <text x="170" y="398" fill="#f8fafc" font-size="10.5" font-weight="bold" text-anchor="middle">ens160: 10.0.0.130/24</text>
+        <text x="170" y="411" fill="#94a3b8" font-size="9.5" text-anchor="middle">MAC 00:0c:29:30:27:1a (MTU 1500)</text>
+      </g>
+
+      <!-- NODE 2: worker-node-01 -->
+      <g id="box-worker1">
+        <rect x="350" y="115" width="260" height="315" rx="10" fill="#0e1c38" stroke="#1e3a6e" stroke-width="2" class="svg-node-box" onclick="inspectNode('worker-node-01')"/>
+        <text x="480" y="138" fill="#38bdf8" font-size="13" font-weight="bold" text-anchor="middle">worker-node-01</text>
+        <text x="480" y="154" fill="#94a3b8" font-size="10.5" text-anchor="middle">v1.36.8 &bull; cri-o://1.36.10 &bull; arm64</text>
+
+        <!-- Pod: webapp-01 -->
+        <g id="pod-webapp-01" class="svg-pod-box" onclick="selectEntity('webapp-01')">
+          <rect x="366" y="168" width="228" height="44" rx="6" fill="#152a52" stroke="#284b8c" stroke-width="1.5"/>
+          <text x="480" y="187" fill="#f8fafc" font-size="11.5" font-weight="bold" text-anchor="middle">webapp-01</text>
+          <text x="480" y="202" fill="#38bdf8" font-size="10.5" font-family="monospace" text-anchor="middle">10.244.126.193</text>
+        </g>
+
+        <!-- Pod: hello-app-guaranteed -->
+        <g id="pod-hello-app-guaranteed" class="svg-pod-box" onclick="selectEntity('hello-app-guaranteed')">
+          <rect x="366" y="222" width="228" height="44" rx="6" fill="#152a52" stroke="#284b8c" stroke-width="1.5"/>
+          <text x="480" y="241" fill="#f8fafc" font-size="11.5" font-weight="bold" text-anchor="middle">hello-app-guaranteed</text>
+          <text x="480" y="256" fill="#38bdf8" font-size="10.5" font-family="monospace" text-anchor="middle">10.244.126.194</text>
+        </g>
+
+        <!-- veth interfaces -->
+        <rect x="366" y="280" width="228" height="48" rx="6" fill="#0b2e33" stroke="#0d9488" stroke-width="1"/>
+        <text x="480" y="297" fill="#2dd4bf" font-size="10" font-weight="bold" text-anchor="middle">veth Pairs (MTU 1480)</text>
+        <text x="480" y="314" fill="#cbd5e1" font-size="9.5" font-family="monospace" text-anchor="middle">cali3d33ba4f007 | calia84d170418c</text>
+
+        <!-- tunl0 -->
+        <rect x="366" y="338" width="228" height="36" rx="6" fill="#10254a" stroke="#06b6d4" stroke-width="1.2"/>
+        <text x="480" y="354" fill="#38bdf8" font-size="10.5" font-weight="bold" text-anchor="middle">tunl0: 10.244.126.192/32</text>
+        <text x="480" y="367" fill="#94a3b8" font-size="9.5" text-anchor="middle">Calico IPIP Tunnel (MTU 1480)</text>
+
+        <!-- ens160 -->
+        <rect x="366" y="382" width="228" height="36" rx="6" fill="#132952" stroke="#38bdf8" stroke-width="1.2"/>
+        <text x="480" y="398" fill="#f8fafc" font-size="10.5" font-weight="bold" text-anchor="middle">ens160: 10.0.0.131/24</text>
+        <text x="480" y="411" fill="#94a3b8" font-size="9.5" text-anchor="middle">MAC 00:0c:29:26:f8:d0 (MTU 1500)</text>
+      </g>
+
+      <!-- NODE 3: worker-node-02 -->
+      <g id="box-worker2">
+        <rect x="660" y="115" width="260" height="315" rx="10" fill="#0e1c38" stroke="#1e3a6e" stroke-width="2" class="svg-node-box" onclick="inspectNode('worker-node-02')"/>
+        <text x="790" y="138" fill="#2dd4bf" font-size="13" font-weight="bold" text-anchor="middle">worker-node-02</text>
+        <text x="790" y="154" fill="#94a3b8" font-size="10.5" text-anchor="middle">v1.36.8 &bull; cri-o://1.36.10 &bull; arm64</text>
+
+        <!-- Pod: hello-app-burstable -->
+        <g id="pod-hello-app-burstable" class="svg-pod-box" onclick="selectEntity('hello-app-burstable')">
+          <rect x="676" y="168" width="228" height="44" rx="6" fill="#152a52" stroke="#284b8c" stroke-width="1.5"/>
+          <text x="790" y="187" fill="#f8fafc" font-size="11.5" font-weight="bold" text-anchor="middle">hello-app-burstable</text>
+          <text x="790" y="202" fill="#2dd4bf" font-size="10.5" font-family="monospace" text-anchor="middle">10.244.2.129</text>
+        </g>
+
+        <!-- Pod: hello-app-besteffort -->
+        <g id="pod-hello-app-besteffort" class="svg-pod-box" onclick="selectEntity('hello-app-besteffort')">
+          <rect x="676" y="222" width="228" height="44" rx="6" fill="#152a52" stroke="#284b8c" stroke-width="1.5"/>
+          <text x="790" y="241" fill="#f8fafc" font-size="11.5" font-weight="bold" text-anchor="middle">hello-app-besteffort</text>
+          <text x="790" y="256" fill="#2dd4bf" font-size="10.5" font-family="monospace" text-anchor="middle">10.244.2.130</text>
+        </g>
+
+        <!-- veth interfaces -->
+        <rect x="676" y="280" width="228" height="48" rx="6" fill="#0b2e33" stroke="#0d9488" stroke-width="1"/>
+        <text x="790" y="297" fill="#2dd4bf" font-size="10" font-weight="bold" text-anchor="middle">veth Pairs (MTU 1480)</text>
+        <text x="790" y="314" fill="#cbd5e1" font-size="9.5" font-family="monospace" text-anchor="middle">calic00499839c1 | calie9fbdfeece7</text>
+
+        <!-- tunl0 -->
+        <rect x="676" y="338" width="228" height="36" rx="6" fill="#10254a" stroke="#06b6d4" stroke-width="1.2"/>
+        <text x="790" y="354" fill="#38bdf8" font-size="10.5" font-weight="bold" text-anchor="middle">tunl0: 10.244.2.128/32</text>
+        <text x="790" y="367" fill="#94a3b8" font-size="9.5" text-anchor="middle">Calico IPIP Tunnel (MTU 1480)</text>
+
+        <!-- ens160 -->
+        <rect x="766" y="382" width="228" height="36" rx="6" fill="#132952" stroke="#38bdf8" stroke-width="1.2" transform="translate(-90,0)"/>
+        <text x="790" y="398" fill="#f8fafc" font-size="10.5" font-weight="bold" text-anchor="middle">ens160: 10.0.0.132/24</text>
+        <text x="790" y="411" fill="#94a3b8" font-size="9.5" text-anchor="middle">MAC 00:0c:29:b2:c2:43 (MTU 1500)</text>
+      </g>
+
+      <!-- Dynamic Flow Layer -->
+      <g id="flowLayer"></g>
+    </svg>
+    <p class="tip">Tip: Click directly on any pod box in the diagram to alternate setting Source and Destination.</p>
+  </section>
+
+  <aside class="sidebar">
+    <div class="card">
+      <h2>
+        <span>Packet Flow Trace</span>
+        <span id="flowTypeBadge" class="flow-badge badge-ew-ipip">EAST-WEST (IPIP)</span>
+      </h2>
+      <ul id="hopList" class="hop-list"></ul>
+    </div>
+
+    <div class="card">
+      <h2><span>Wire Header &amp; Encapsulation</span></h2>
+      <div id="headerBox" class="header-box"></div>
+    </div>
+
+    <div class="card">
+      <h2><span>Node / Interface Inspector</span></h2>
+      <div id="inspectGrid" class="inspect-grid"></div>
+    </div>
+  </aside>
+</main>
+
+<script>
+  const endpoints = {
+    "external": {
+      id: "external",
+      label: "External User (Internet Client)",
+      ip: "203.0.113.45",
+      node: "external",
+      x: 480,
+      y: 72,
+      veth: "N/A (External WAN)"
+    },
+    "webapp-01": {
+      id: "webapp-01",
+      label: "webapp-01 (worker-node-01)",
+      ip: "10.244.126.193",
+      node: "worker-node-01",
+      x: 480,
+      y: 190,
+      veth: "cali3d33ba4f007"
+    },
+    "hello-app-guaranteed": {
+      id: "hello-app-guaranteed",
+      label: "hello-app-guaranteed (worker-node-01)",
+      ip: "10.244.126.194",
+      node: "worker-node-01",
+      x: 480,
+      y: 244,
+      veth: "calia84d170418c"
+    },
+    "hello-app-burstable": {
+      id: "hello-app-burstable",
+      label: "hello-app-burstable (worker-node-02)",
+      ip: "10.244.2.129",
+      node: "worker-node-02",
+      x: 790,
+      y: 190,
+      veth: "calic00499839c1"
+    },
+    "hello-app-besteffort": {
+      id: "hello-app-besteffort",
+      label: "hello-app-besteffort (worker-node-02)",
+      ip: "10.244.2.130",
+      node: "worker-node-02",
+      x: 790,
+      y: 244,
+      veth: "calie9fbdfeece7"
+    },
+    "coredns": {
+      id: "coredns",
+      label: "coredns (kuber-master)",
+      ip: "10.244.56.193",
+      node: "kuber-master",
+      x: 170,
+      y: 244,
+      veth: "cali109bbe95aec"
+    },
+    "apiserver": {
+      id: "apiserver",
+      label: "kube-apiserver (kuber-master)",
+      ip: "10.0.0.130",
+      node: "kuber-master",
+      x: 170,
+      y: 190,
+      veth: "hostNetwork (ens160)"
+    }
+  };
+
+  const nodes = {
+    "kuber-master": {
+      name: "kuber-master",
+      role: "control-plane",
+      k8s: "v1.37.4",
+      crio: "cri-o://1.37.5",
+      ens160: "10.0.0.130/24",
+      mac: "00:0c:29:30:27:1a",
+      tunl0: "10.244.56.192/32",
+      veths: "cali109bbe95aec, cali99e287203d0, calia8ff2878bf9",
+      rxTx: "RX 683.3 MB / TX 86.8 MB",
+      x: 170
+    },
+    "worker-node-01": {
+      name: "worker-node-01",
+      role: "worker",
+      k8s: "v1.36.8",
+      crio: "cri-o://1.36.10",
+      ens160: "10.0.0.131/24",
+      mac: "00:0c:29:26:f8:d0",
+      tunl0: "10.244.126.192/32",
+      veths: "cali3d33ba4f007, calia84d170418c",
+      rxTx: "RX 611.3 MB / TX 23.0 MB",
+      x: 480
+    },
+    "worker-node-02": {
+      name: "worker-node-02",
+      role: "worker",
+      k8s: "v1.36.8",
+      crio: "cri-o://1.36.10",
+      ens160: "10.0.0.132/24",
+      mac: "00:0c:29:b2:c2:43",
+      tunl0: "10.244.2.128/32",
+      veths: "calic00499839c1, calie9fbdfeece7",
+      rxTx: "RX 545.6 MB / TX 22.3 MB",
+      x: 790
+    }
+  };
+
+  const srcSelect = document.getElementById("srcSelect");
+  const dstSelect = document.getElementById("dstSelect");
+  const flowLayer = document.getElementById("flowLayer");
+  const hopList = document.getElementById("hopList");
+  const headerBox = document.getElementById("headerBox");
+  const flowTypeBadge = document.getElementById("flowTypeBadge");
+  const inspectGrid = document.getElementById("inspectGrid");
+
+  let clickToggle = true;
+
+  function initDropdowns() {
+    Object.values(endpoints).forEach(ep => {
+      const opt1 = document.createElement("option");
+      opt1.value = ep.id;
+      opt1.textContent = `${ep.label} [${ep.ip}]`;
+      srcSelect.appendChild(opt1);
+
+      if (ep.id !== "external") {
+        const opt2 = document.createElement("option");
+        opt2.value = ep.id;
+        opt2.textContent = `${ep.label} [${ep.ip}]`;
+        dstSelect.appendChild(opt2);
+      }
+    });
+
+    srcSelect.value = "webapp-01";
+    dstSelect.value = "hello-app-burstable";
+  }
+
+  function selectEntity(id) {
+    if (id === "external") {
+      srcSelect.value = "external";
+      if (dstSelect.value === "external") dstSelect.value = "webapp-01";
+    } else {
+      if (clickToggle) {
+        if (dstSelect.value !== id) srcSelect.value = id;
+      } else {
+        if (srcSelect.value !== id) dstSelect.value = id;
+      }
+      clickToggle = !clickToggle;
+    }
+    const ep = endpoints[id];
+    if (ep && nodes[ep.node]) inspectNode(ep.node);
+    renderFlow();
+  }
+
+  function inspectNode(nodeId) {
+    const n = nodes[nodeId];
+    if (!n) return;
+    inspectGrid.innerHTML = `
+      <div class="k">Hostname:</div><div class="v">${n.name} (${n.role})</div>
+      <div class="k">Versions:</div><div class="v">${n.k8s} / ${n.crio}</div>
+      <div class="k">ens160 IP:</div><div class="v">${n.ens160}</div>
+      <div class="k">ens160 MAC:</div><div class="v">${n.mac}</div>
+      <div class="k">tunl0 IP:</div><div class="v">${n.tunl0}</div>
+      <div class="k">cali* veths:</div><div class="v">${n.veths}</div>
+      <div class="k">Traffic Stats:</div><div class="v">${n.rxTx}</div>
+    `;
+  }
+
+  function addPath(d, color, marker, dashed = true) {
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", color);
+    path.setAttribute("stroke-width", "3.5");
+    if (dashed) path.setAttribute("class", "packet-anim");
+    if (marker) path.setAttribute("marker-end", `url(#${marker})`);
+    flowLayer.appendChild(path);
+  }
+
+  function addTag(x, y, text, color) {
+    const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    const width = text.length * 6.5 + 16;
+    rect.setAttribute("x", x - width / 2);
+    rect.setAttribute("y", y - 11);
+    rect.setAttribute("width", width);
+    rect.setAttribute("height", 20);
+    rect.setAttribute("rx", 4);
+    rect.setAttribute("fill", "#060d1f");
+    rect.setAttribute("stroke", color);
+    rect.setAttribute("stroke-width", "1.2");
+
+    const txt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    txt.setAttribute("x", x);
+    txt.setAttribute("y", y + 3);
+    txt.setAttribute("fill", color);
+    txt.setAttribute("font-size", "10");
+    txt.setAttribute("font-weight", "bold");
+    txt.setAttribute("text-anchor", "middle");
+    txt.textContent = text;
+
+    g.appendChild(rect);
+    g.appendChild(txt);
+    flowLayer.appendChild(g);
+  }
+
+  function renderFlow() {
+    const src = endpoints[srcSelect.value];
+    const dst = endpoints[dstSelect.value];
+
+    // Reset pod highlights
+    document.querySelectorAll(".svg-pod-box rect").forEach(r => {
+      r.setAttribute("stroke", "#284b8c");
+      r.setAttribute("stroke-width", "1.5");
+    });
+    document.querySelector("#node-external rect").setAttribute("stroke", "#f59e0b");
+
+    const srcRect = document.querySelector(`#pod-${src.id} rect`) || document.querySelector(`#node-${src.id} rect`);
+    const dstRect = document.querySelector(`#pod-${dst.id} rect`);
+    if (srcRect) {
+      srcRect.setAttribute("stroke", "#38bdf8");
+      srcRect.setAttribute("stroke-width", "3");
+    }
+    if (dstRect) {
+      dstRect.setAttribute("stroke", "#2dd4bf");
+      dstRect.setAttribute("stroke-width", "3");
+    }
+
+    flowLayer.innerHTML = "";
+    hopList.innerHTML = "";
+
+    if (src.id === dst.id) {
+      flowTypeBadge.className = "flow-badge badge-ew-local";
+      flowTypeBadge.textContent = "LOOPBACK (lo)";
+      hopList.innerHTML = `<li class="hop-item"><div class="hop-title">Local Loopback (127.0.0.1 / MTU 65536)</div><div class="hop-sub">Source and destination are the same endpoint (${src.ip}).</div></li>`;
+      headerBox.innerHTML = `<span class="lbl">Interface:</span> lo (MTU 65536)<br><span class="lbl">Src IP:</span> ${src.ip} &rarr; <span class="lbl">Dst IP:</span> ${dst.ip}`;
+      return;
+    }
+
+    const hops = [];
+
+    // Case 1: North-South Ingress (External -> Pod)
+    if (src.id === "external") {
+      flowTypeBadge.className = "flow-badge badge-ns";
+      flowTypeBadge.textContent = "NORTH-SOUTH (INGRESS)";
+
+      const ingressNode = nodes["worker-node-01"];
+      const targetNode = nodes[dst.node];
+
+      // Path from External to worker-node-01 ens160
+      addPath(`M 480 72 L 480 100 L 325 100 L 325 400 L 366 400`, "#f59e0b", "arrAmber");
+      addTag(325, 250, "NodePort :30080", "#fbbf24");
+
+      hops.push({
+        type: "ns",
+        title: "1. External Client &rarr; NodePort Ingress",
+        sub: `203.0.113.45 &rarr; 10.0.0.131:30080 (worker-node-01 ens160)`
+      });
+
+      hops.push({
+        type: "ns",
+        title: "2. kube-proxy DNAT &amp; Masquerade",
+        sub: `iptables/IPVS rewrites Dst IP 10.0.0.131:30080 &rarr; ${dst.ip}:80`
+      });
+
+      if (dst.node === "worker-node-01") {
+        addPath(`M 480 382 L 480 328 L 480 ${dst.y + 22}`, "#2dd4bf", "arrTeal");
+        hops.push({
+          type: "",
+          title: "3. Local veth Delivery",
+          sub: `worker-node-01 routes directly via ${dst.veth} &rarr; ${dst.id} (${dst.ip})`
+        });
+        headerBox.innerHTML = `
+          <span class="lbl">Flow Direction:</span> North-South (External Ingress)<br>
+          <span class="lbl">Pre-DNAT:</span> 203.0.113.45 &rarr; 10.0.0.131:30080<br>
+          <span class="lbl">Post-DNAT:</span> 10.0.0.131 (SNAT) &rarr; ${dst.ip}:80<br>
+          <span class="lbl">Encapsulation:</span> None (Target pod is local)
+        `;
+      } else {
+        // Cross-node IPIP after NodePort DNAT
+        addPath(`M 480 430 L 480 498 L ${targetNode.x} 498 L ${targetNode.x} 430`, "#2dd4bf", "arrTeal");
+        addPath(`M ${targetNode.x} 382 L ${targetNode.x} ${dst.y + 22}`, "#2dd4bf", "arrTeal");
+        addTag((480 + targetNode.x) / 2, 468, "IPIP Tunnel (Proto 4)", "#2dd4bf");
+
+        hops.push({
+          type: "ipip",
+          title: "3. Calico IPIP Encapsulation (tunl0)",
+          sub: `Outer IP: 10.0.0.131 &rarr; ${targetNode.ens160.split('/')[0]} | Inner: 10.244.126.192 &rarr; ${dst.ip}`
+        });
+        hops.push({
+          type: "ipip",
+          title: `4. Decapsulation at ${targetNode.name}`,
+          sub: `tunl0 strips outer header &rarr; ${dst.veth} &rarr; ${dst.id} (${dst.ip})`
+        });
+        headerBox.innerHTML = `
+          <span class="lbl">Flow Direction:</span> North-South + Inter-Node IPIP<br>
+          <span class="lbl">Outer IP Header:</span> 10.0.0.131 &rarr; ${targetNode.ens160.split('/')[0]} (Proto 4)<br>
+          <span class="lbl">Inner IP Header:</span> 10.244.126.192 &rarr; ${dst.ip}<br>
+          <span class="lbl">Effective MTU:</span> 1480 bytes (20B IPIP overhead)
+        `;
+      }
+    }
+    // Case 2: East-West Same Node
+    else if (src.node === dst.node) {
+      flowTypeBadge.className = "flow-badge badge-ew-local";
+      flowTypeBadge.textContent = "EAST-WEST (INTRA-NODE)";
+      const n = nodes[src.node];
+
+      addPath(`M ${src.x + 80} ${src.y} L ${src.x + 115} ${src.y} L ${src.x + 115} 304 L ${dst.x + 80} 304 L ${dst.x + 80} ${dst.y}`, "#38bdf8", "arrTeal");
+      addTag(src.x + 115, 290, "Local Kernel Route", "#38bdf8");
+
+      hops.push({
+        type: "",
+        title: `1. Pod Egress (${src.id})`,
+        sub: `Packet leaves eth0 (${src.ip}) &rarr; host veth ${src.veth}`
+      });
+      hops.push({
+        type: "",
+        title: `2. Host Kernel Routing (${n.name})`,
+        sub: `Local /32 route matches ${dst.ip}; bypasses tunl0 and ens160`
+      });
+      hops.push({
+        type: "",
+        title: `3. Pod Ingress (${dst.id})`,
+        sub: `Delivered via ${dst.veth} &rarr; eth0 (${dst.ip})`
+      });
+
+      headerBox.innerHTML = `
+        <span class="lbl">Flow Direction:</span> East-West (Same Node: ${n.name})<br>
+        <span class="lbl">Source IP:</span> ${src.ip} (${src.veth})<br>
+        <span class="lbl">Destination IP:</span> ${dst.ip} (${dst.veth})<br>
+        <span class="lbl">Encapsulation:</span> None (Direct veth switching, MTU 1480)
+      `;
+    }
+    // Case 3: East-West Cross Node (IPIP Overlay)
+    else {
+      flowTypeBadge.className = "flow-badge badge-ew-ipip";
+      flowTypeBadge.textContent = "EAST-WEST (IPIP OVERLAY)";
+      const srcNode = nodes[src.node];
+      const dstNode = nodes[dst.node];
+
+      // Down from src pod to underlay
+      addPath(`M ${srcNode.x - 45} ${src.y + 22} L ${srcNode.x - 45} 498 L ${dstNode.x + 45} 498 L ${dstNode.x + 45} ${dst.y + 22}`, "#2dd4bf", "arrTeal");
+      addTag((srcNode.x + dstNode.x) / 2, 468, `IPIP: ${srcNode.ens160.split('/')[0]} -> ${dstNode.ens160.split('/')[0]}`, "#2dd4bf");
+
+      hops.push({
+        type: "",
+        title: `1. Pod Egress (${src.id})`,
+        sub: `${src.ip} &rarr; host veth ${src.veth} on ${srcNode.name}`
+      });
+      hops.push({
+        type: "ipip",
+        title: `2. Calico IPIP Encapsulation (${srcNode.name} tunl0)`,
+        sub: `Route via ${srcNode.tunl0}; wraps inner packet in Outer IP (${srcNode.ens160.split('/')[0]} &rarr; ${dstNode.ens160.split('/')[0]})`
+      });
+      hops.push({
+        type: "ipip",
+        title: `3. Underlay Transit (10.0.0.0/24)`,
+        sub: `Transmitted over ens160 (${srcNode.mac} &rarr; ${dstNode.mac}) as IP Protocol 4`
+      });
+      hops.push({
+        type: "ipip",
+        title: `4. Decapsulation &amp; Pod Delivery (${dstNode.name})`,
+        sub: `tunl0 (${dstNode.tunl0}) strips outer IP &rarr; ${dst.veth} &rarr; ${dst.id} (${dst.ip})`
+      });
+
+      headerBox.innerHTML = `
+        <span class="lbl">Flow Direction:</span> East-West (Cross-Node IPIP)<br>
+        <span class="lbl">Outer IP Header:</span> ${srcNode.ens160.split('/')[0]} &rarr; ${dstNode.ens160.split('/')[0]} (Proto 4)<br>
+        <span class="lbl">Inner IP Header:</span> ${src.ip} &rarr; ${dst.ip}<br>
+        <span class="lbl">MTU:</span> 1480 bytes (20B outer header inside 1500B ens160)
+      `;
+    }
+
+    hops.forEach(h => {
+      const li = document.createElement("li");
+      li.className = `hop-item ${h.type}`;
+      li.innerHTML = `<div class="hop-title">${h.title}</div><div class="hop-sub">${h.sub}</div>`;
+      hopList.appendChild(li);
+    });
+  }
+
+  document.getElementById("swapBtn").addEventListener("click", () => {
+    if (srcSelect.value === "external") return;
+    const temp = srcSelect.value;
+    srcSelect.value = dstSelect.value;
+    dstSelect.value = temp;
+    renderFlow();
+  });
+
+  srcSelect.addEventListener("change", renderFlow);
+  dstSelect.addEventListener("change", renderFlow);
+
+  initDropdowns();
+  inspectNode("worker-node-01");
+  renderFlow();
+</script>
+</body>
+</html>
