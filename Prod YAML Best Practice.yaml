@@ -1,0 +1,237 @@
+# ==============================================================================
+# 1. API VERSION & KIND
+# ==============================================================================
+# Stable API group for stateless application Deployments in Kubernetes
+apiVersion: apps/v1
+kind: Deployment
+
+# ==============================================================================
+# 2. METADATA & STANDARD LABELS
+# ==============================================================================
+metadata:
+  name: order-api
+  # Isolate production workloads in a dedicated namespace (never deploy to 'default')
+  namespace: production
+  # Recommended Kubernetes labels for GitOps (ArgoCD/Flux), observability, and auditing
+  labels:
+    app.kubernetes.io/name: order-api
+    app.kubernetes.io/instance: order-api-prod
+    app.kubernetes.io/component: backend
+    app.kubernetes.io/part-of: commerce-platform
+    app.kubernetes.io/version: "2.4.1"
+  # Non-identifying metadata recorded in `kubectl rollout history` for incident audits
+  annotations:
+    kubernetes.io/change-cause: "Release v2.4.1 - security patch and connection pool tuning"
+
+# ==============================================================================
+# 3. DEPLOYMENT SPEC & ZERO-DOWNTIME ROLLOUT STRATEGY
+# ==============================================================================
+spec:
+  # Minimum 3 replicas ensures high availability across multiple nodes/zones
+  replicas: 3
+  # Caps old ReplicaSets stored in etcd while retaining 5 instant rollback points
+  revisionHistoryLimit: 5
+  # Marks the rollout as failed if new Pods do not become Ready within 5 minutes
+  progressDeadlineSeconds: 300
+
+  # Ensures zero-downtime updates: spins up a healthy replacement before terminating an old Pod
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1        # Allows up to 4 Pods temporarily during rollout
+      maxUnavailable: 0  # Guarantees all 3 baseline Pods stay available until new ones pass readiness
+
+  # Immutable label selector linking this Deployment to the Pods it manages
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: order-api
+      app.kubernetes.io/instance: order-api-prod
+
+  # ============================================================================
+  # 4. POD TEMPLATE METADATA
+  # ============================================================================
+  template:
+    metadata:
+      labels:
+        # Must match spec.selector.matchLabels exactly
+        app.kubernetes.io/name: order-api
+        app.kubernetes.io/instance: order-api-prod
+        app.kubernetes.io/component: backend
+        app.kubernetes.io/version: "2.4.1"
+      annotations:
+        # Enables Prometheus metrics scraping without hardcoding targets
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+
+    # ==========================================================================
+    # 5. POD SECURITY, IDENTITY & GRACEFUL SHUTDOWN
+    # ==========================================================================
+    spec:
+      # Assigns a dedicated, least-privilege IAM/RBAC identity to the Pod
+      serviceAccountName: order-api-sa
+      # Blocks mounting the Kubernetes API token unless the app explicitly queries the K8s API
+      automountServiceAccountToken: false
+      # Gives in-flight HTTP requests 30 seconds to finish before Kubernetes sends SIGKILL
+      terminationGracePeriodSeconds: 30
+
+      # Pod-level security baseline compliant with Kubernetes 'Restricted' Pod Security Standard
+      securityContext:
+        runAsNonRoot: true        # Rejects any image configured to run as UID 0 (root)
+        runAsUser: 10001          # Runs container processes as an unprivileged user ID
+        runAsGroup: 10001         # Sets primary group ID to non-root
+        fsGroup: 10001            # Ensures mounted volumes are owned by GID 10001
+        seccompProfile:
+          type: RuntimeDefault    # Blocks dangerous Linux kernel syscalls by default
+
+      # ========================================================================
+      # 6. HIGH AVAILABILITY & NODE PLACEMENT
+      # ========================================================================
+      # Hard constraint: spreads Pods evenly across Availability Zones (survives a full AZ outage)
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: order-api
+
+      # Soft preference: avoids placing two replicas on the same physical/virtual worker node
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: order-api
+                topologyKey: kubernetes.io/hostname
+
+      # ========================================================================
+      # 7. CONTAINER IMAGE & NETWORK PORTS
+      # ========================================================================
+      containers:
+        - name: order-api
+          # Pinning BOTH tag and immutable SHA-256 digest prevents supply-chain tag tampering
+          image: ghcr.io/acme-corp/order-api:2.4.1@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+          # Uses cached image if digest is already present on the node
+          imagePullPolicy: IfNotPresent
+
+          # Named ports allow probes and Services to reference ports by name rather than number
+          ports:
+            - name: http
+              containerPort: 8080 # Unprivileged port (>1024) required for non-root containers
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+
+          # ======================================================================
+          # 8. ENVIRONMENT CONFIGURATION & SECRETS
+          # ======================================================================
+          env:
+            - name: APP_ENV
+              value: "production"
+            # Downward API: exposes the Pod's own name for structured logging/tracing
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            # Pulls sensitive credentials from a Kubernetes Secret (never hardcode in YAML)
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: order-api-db-secret
+                  key: password
+
+          # Bulk-injects non-sensitive configuration keys from a ConfigMap
+          envFrom:
+            - configMapRef:
+                name: order-api-config
+
+          # ======================================================================
+          # 9. RESOURCE REQUESTS & LIMITS
+          # ======================================================================
+          resources:
+            # Guaranteed CPU/RAM reserved by kube-scheduler when placing the Pod
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            # Hard ceiling: prevents memory leaks (OOMKilled) or CPU spikes from starving neighbors
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+
+          # ======================================================================
+          # 10. THREE-TIER HEALTH PROBES
+          # ======================================================================
+          # Protects slow-booting apps (up to 24 * 5s = 120s) before liveness checks start
+          startupProbe:
+            httpGet:
+              path: /healthz/startup
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+
+          # Gates live traffic: removes Pod from Service endpoints if dependencies fail
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          # Self-healing check: restarts container only if the process deadlocks
+          livenessProbe:
+            httpGet:
+              path: /healthz/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          # ======================================================================
+          # 11. CONTAINER-LEVEL SECURITY HARDENING
+          # ======================================================================
+          securityContext:
+            # Blocks processes from gaining higher privileges (e.g., via setuid binaries)
+            allowPrivilegeEscalation: false
+            # Locks the container root filesystem as read-only so attackers cannot write malware
+            readOnlyRootFilesystem: true
+            # Drops every Linux kernel capability (NET_RAW, SYS_ADMIN, etc.)
+            capabilities:
+              drop:
+                - ALL
+
+          # ======================================================================
+          # 12. LIFECYCLE HOOKS & VOLUME MOUNTS
+          # ======================================================================
+          # Pauses 5s before SIGTERM so kube-proxy/Ingress finishes removing the Pod IP
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
+
+          volumeMounts:
+            # Provides writable temporary scratch space since root filesystem is read-only
+            - name: tmp-dir
+              mountPath: /tmp
+            # Mounts config files read-only so runtime processes cannot alter them
+            - name: app-config-vol
+              mountPath: /etc/order-api
+              readOnly: true
+
+      # ========================================================================
+      # 13. VOLUMES
+      # ========================================================================
+      volumes:
+        # Size-capped ephemeral storage prevents /tmp writes from filling the worker node disk
+        - name: tmp-dir
+          emptyDir:
+            sizeLimit: 100Mi
+        - name: app-config-vol
+          configMap:
+            name: order-api-files
