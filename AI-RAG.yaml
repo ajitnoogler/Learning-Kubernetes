@@ -1,0 +1,286 @@
+# ==============================================================================
+# 1. API VERSION & KIND
+# ==============================================================================
+# Stable Kubernetes API group for stateless application Deployments
+apiVersion: apps/v1
+kind: Deployment
+
+# ==============================================================================
+# 2. METADATA & STANDARD LABELS
+# ==============================================================================
+metadata:
+  name: rag-orchestrator
+  # Isolate AI pipelines in a dedicated namespace for strict RBAC, quotas, and NetworkPolicies
+  namespace: ai-production
+  # Recommended Kubernetes labels for GitOps (ArgoCD/Flux), cost tracking, and observability
+  labels:
+    app.kubernetes.io/name: rag-orchestrator
+    app.kubernetes.io/instance: rag-orchestrator-prod
+    app.kubernetes.io/component: rag-pipeline
+    app.kubernetes.io/part-of: enterprise-genai-platform
+    app.kubernetes.io/version: "1.8.0"
+  # Recorded in `kubectl rollout history` for audit trails and incident rollbacks
+  annotations:
+    kubernetes.io/change-cause: "Release v1.8.0 - hybrid dense/sparse retrieval + reranker tuning"
+
+# ==============================================================================
+# 3. DEPLOYMENT SPEC & ZERO-DOWNTIME ROLLOUT STRATEGY
+# ==============================================================================
+spec:
+  # Runs 3 replicas so concurrent embedding, reranking, and LLM streaming requests scale cleanly
+  replicas: 3
+  # Caps old ReplicaSets in etcd while preserving 5 instant rollback revisions
+  revisionHistoryLimit: 5
+  # Fails the rollout if new Pods take longer than 10 minutes (accounts for embedding model downloads)
+  progressDeadlineSeconds: 600
+
+  # Zero-downtime rollout: boots a healthy new RAG Pod before terminating an existing one
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1        # Allows 1 extra Pod during rollout
+      maxUnavailable: 0  # Ensures zero dropped user chat/retrieval sessions
+
+  # Immutable label selector binding this Deployment to the Pods it owns
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rag-orchestrator
+      app.kubernetes.io/instance: rag-orchestrator-prod
+
+  # ============================================================================
+  # 4. POD TEMPLATE METADATA
+  # ============================================================================
+  template:
+    metadata:
+      labels:
+        # Must match spec.selector.matchLabels
+        app.kubernetes.io/name: rag-orchestrator
+        app.kubernetes.io/instance: rag-orchestrator-prod
+        app.kubernetes.io/component: rag-pipeline
+        app.kubernetes.io/version: "1.8.0"
+      annotations:
+        # Exposes AI telemetry (retrieval latency, rerank time, token throughput, cache hit rate)
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+
+    # ==========================================================================
+    # 5. POD SECURITY, IDENTITY & STREAMING SHUTDOWN GRACE PERIOD
+    # ==========================================================================
+    spec:
+      # Dedicated least-privilege ServiceAccount (e.g., mapped via IRSA/Workload Identity for S3/Bedrock)
+      serviceAccountName: rag-orchestrator-sa
+      # Prevents mounting the Kubernetes cluster API token inside the Pod
+      automountServiceAccountToken: false
+      # Extended to 90s so long-running SSE/token-streaming LLM responses finish before SIGKILL
+      terminationGracePeriodSeconds: 90
+
+      # Enforces Kubernetes 'Restricted' Pod Security Standard
+      securityContext:
+        runAsNonRoot: true        # Blocks any container image running as root (UID 0)
+        runAsUser: 10001          # Runs Python/Uvicorn workers as an unprivileged user
+        runAsGroup: 10001         # Sets primary group ID to non-root
+        fsGroup: 10001            # Grants group ownership of mounted volumes to GID 10001
+        seccompProfile:
+          type: RuntimeDefault    # Restricts dangerous Linux kernel syscalls
+
+      # ========================================================================
+      # 6. HIGH AVAILABILITY & NODE PLACEMENT
+      # ========================================================================
+      # Spreads RAG orchestrator Pods evenly across Availability Zones
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: rag-orchestrator
+
+      # Soft preference to place replicas on separate worker nodes
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: rag-orchestrator
+                topologyKey: kubernetes.io/hostname
+
+      # ========================================================================
+      # 7. INIT CONTAINER (PRE-WARM EMBEDDING / RERANKER WEIGHTS)
+      # ========================================================================
+      # Fetches local cross-encoder reranker or embedding weights from internal object storage
+      # before the main API starts, avoiding cold-start timeouts and internet egress at runtime
+      initContainers:
+        - name: fetch-reranker-weights
+          image: ghcr.io/acme-corp/model-sync-cli:1.2.0@sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a
+          command:
+            - "/bin/sh"
+            - "-c"
+            - "sync-models --bucket s3://enterprise-ai-artifacts/bge-reranker-v2-m3/ --dest /models/reranker"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
+
+      # ========================================================================
+      # 8. MAIN RAG APPLICATION CONTAINER
+      # ========================================================================
+      containers:
+        - name: rag-orchestrator
+          # Pin BOTH semantic tag and immutable SHA-256 digest to prevent supply-chain tampering
+          image: ghcr.io/acme-corp/rag-orchestrator:1.8.0@sha256:7902699be42c8a8e46fbbb4501726517e86b22c56a189f7625a6da49081b2451
+          imagePullPolicy: IfNotPresent
+
+          # Named ports for HTTP API (unprivileged >1024) and Prometheus metrics
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+
+          # ======================================================================
+          # 9. RAG PIPELINE CONFIGURATION & SECRETS
+          # ======================================================================
+          env:
+            - name: APP_ENV
+              value: "production"
+            # Forces Hugging Face / PyTorch libraries to run offline using pre-fetched weights
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            # Directs temporary tokenizer and cache files to the writable /tmp mount
+            - name: HF_HOME
+              value: "/tmp/huggingface"
+            # Downward API: attaches Pod identity to OpenTelemetry/LangSmith traces
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+
+            # Sensitive credentials injected exclusively via Kubernetes Secrets (never plaintext)
+            - name: VECTOR_DB_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rag-vector-db-secret
+                  key: api-key
+            - name: LLM_GATEWAY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: rag-llm-gateway-secret
+                  key: api-key
+
+          # Non-sensitive RAG tuning parameters (chunk size, top-k, rerank threshold, endpoints)
+          envFrom:
+            - configMapRef:
+                name: rag-pipeline-config
+
+          # ======================================================================
+          # 10. RESOURCE REQUESTS & LIMITS (SIZED FOR EMBEDDINGS / RERANKING)
+          # ======================================================================
+          resources:
+            # Guaranteed CPU/RAM reserved on the node (local rerankers need higher baseline RAM)
+            requests:
+              cpu: "1000m"
+              memory: "2Gi"
+            # Hard ceiling: prevents large document batching or tensor spikes from OOMKilling the node
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+
+          # ======================================================================
+          # 11. THREE-TIER HEALTH PROBES (TUNED FOR MODEL LOADING)
+          # ======================================================================
+          # Allows up to 3 minutes (36 * 5s) to load reranker/embedding weights into RAM on boot
+          startupProbe:
+            httpGet:
+              path: /healthz/startup
+              port: http
+            periodSeconds: 5
+            failureThreshold: 36
+
+          # Removes Pod from Service routing if Vector DB or LLM Gateway connectivity degrades
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          # Restarts container only if the FastAPI/async event loop deadlocks
+          livenessProbe:
+            httpGet:
+              path: /healthz/live
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          # ======================================================================
+          # 12. CONTAINER-LEVEL SECURITY HARDENING
+          # ======================================================================
+          securityContext:
+            allowPrivilegeEscalation: false # Blocks setuid/privilege elevation
+            readOnlyRootFilesystem: true    # Prevents runtime code injection or tampering
+            capabilities:
+              drop:
+                - ALL                       # Strips all Linux kernel capabilities
+
+          # ======================================================================
+          # 13. LIFECYCLE HOOKS & VOLUME MOUNTS
+          # ======================================================================
+          # Delays SIGTERM by 10s so Ingress/Service Mesh stops routing new RAG queries first
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 10"]
+
+          volumeMounts:
+            # Mounts pre-fetched reranker/embedding models read-only so processes cannot alter weights
+            - name: model-cache
+              mountPath: /models
+              readOnly: true
+            # Writable scratch directory for document parsing buffers and HF tokenizers
+            - name: tmp-dir
+              mountPath: /tmp
+            # Shared memory mount required by PyTorch/ONNX Runtime workers to prevent Bus Errors
+            - name: dshm
+              mountPath: /dev/shm
+            # Prompt templates and guardrail rules mounted read-only from ConfigMap
+            - name: prompt-templates
+              mountPath: /etc/rag/prompts
+              readOnly: true
+
+      # ========================================================================
+      # 14. VOLUMES
+      # ========================================================================
+      volumes:
+        # Ephemeral storage for model weights populated by the initContainer
+        - name: model-cache
+          emptyDir:
+            sizeLimit: 4Gi
+        # Size-capped scratch space prevents oversized document uploads from filling node disk
+        - name: tmp-dir
+          emptyDir:
+            sizeLimit: 512Mi
+        # RAM-backed /dev/shm (overrides Docker's default 64MB limit for PyTorch/ONNX inference)
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+        # Version-controlled system prompts and guardrail policies
+        - name: prompt-templates
+          configMap:
+            name: rag-prompt-templates
