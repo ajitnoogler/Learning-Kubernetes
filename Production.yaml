@@ -1,0 +1,206 @@
+# ==========================================
+# 1. API VERSION + OBJECT TYPE
+# ==========================================
+apiVersion: apps/v1
+kind: Deployment
+
+# ==========================================
+# 2. METADATA
+# ==========================================
+metadata:
+  name: llm-inference-deployment
+  namespace: ai-workloads
+  labels:
+    app: llm-inference
+    model: qwen-3-8b
+    workload-type: gpu-inference
+  annotations:
+    kubernetes.io/change-cause: "Deploy vLLM inference server v0.6.4 with 1x NVIDIA GPU"
+
+# ==========================================
+# 3. DESIRED STATE & GPU ROLLOUT STRATEGY
+# ==========================================
+spec:
+  # Number of model replicas (each replica requires its own dedicated GPU below)
+  replicas: 2
+  revisionHistoryLimit: 3
+
+  # CRITICAL FOR AI: GPUs are expensive and scarce. If you only have 2 GPUs in the cluster,
+  # `maxSurge: 1` will hang waiting for a 3rd GPU. `Recreate` or `maxSurge: 0` frees a GPU first.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+
+  selector:
+    matchLabels:
+      app: llm-inference
+
+  # ==========================================
+  # 4. POD TEMPLATE
+  # ==========================================
+  template:
+    metadata:
+      labels:
+        app: llm-inference
+        model: qwen-3-8b
+      annotations:
+        # Scrapes AI-specific metrics (TTFT, tokens/sec, KV-cache usage) for Prometheus
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+
+    # ==========================================
+    # 5. GPU SCHEDULING, TOLERATIONS & LIFECYCLE
+    # ==========================================
+    spec:
+      serviceAccountName: ai-inference-sa
+
+      # Gives long-running streaming responses time to finish before terminating the Pod
+      terminationGracePeriodSeconds: 60
+
+      # Forces Kubernetes to schedule this Pod ONLY onto nodes labeled as having NVIDIA GPUs
+      nodeSelector:
+        accelerator: nvidia-gpu
+
+      # Allows this Pod to schedule onto GPU nodes that are "tainted" to keep regular apps off
+      tolerations:
+        - key: "nvidia.com"
+          operator: "Exists"
+          effect: "NoSchedule"
+
+      # Ensures CUDA libraries/drivers inside the container share the host GPU safely
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+
+      # ==========================================
+      # 6. INIT CONTAINER (PRE-FETCH MODEL WEIGHTS)
+      # ==========================================
+      # Downloads model weights from object storage (e.g., S3) before the inference server starts
+      initContainers:
+        - name: model-downloader
+          image: amazon/aws-cli:2.17.0
+          command:
+            - "/bin/sh"
+            - "-c"
+            - "aws s3 sync s3://enterprise-ai-models/qwen-3-8b/ /models/qwen-3-8b/ --only-show-errors"
+          volumeMounts:
+            - name: model-storage
+              mountPath: /models
+
+      # ==========================================
+      # 7. MAIN INFERENCE CONTAINER
+      # ==========================================
+      containers:
+        - name: vllm-server
+          # Pinned inference engine image
+          image: vllm/vllm-openai:v0.6.4
+          imagePullPolicy: IfNotPresent
+
+          # CLI arguments configuring model path, tensor parallelism, and KV-cache memory
+          args:
+            - "--model=/models/qwen-3-8b"
+            - "--served-model-name=qwen-3-8b"
+            - "--gpu-memory-utilization=0.90"
+            - "--max-model-len=8192"
+            - "--port=8000"
+
+          ports:
+            - name: http-api
+              containerPort: 8000
+              protocol: TCP
+
+          # ==========================================
+          # 8. AI ENVIRONMENT VARIABLES & TOKENS
+          # ==========================================
+          env:
+            # Restricts PyTorch/CUDA visibility to the assigned GPU
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: "all"
+            # Points Hugging Face / local cache to writable storage
+            - name: HF_HOME
+              value: "/tmp/huggingface"
+            # Injects Hugging Face or internal model registry token securely
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ai-registry-secrets
+                  key: hf-token
+
+          # ==========================================
+          # 9. CPU, RAM & GPU RESOURCE ALLOCATION
+          # ==========================================
+          resources:
+            requests:
+              cpu: "4"
+              memory: "16Gi"
+              # Requests 1 dedicated NVIDIA GPU (GPUs cannot be fractionally requested natively)
+              nvidia.com: "1"
+            limits:
+              cpu: "8"
+              memory: "32Gi"
+              # GPU limits MUST equal GPU requests in Kubernetes
+              nvidia.com: "1"
+
+          # ==========================================
+          # 10. EXTENDED HEALTH CHECKS FOR LARGE MODELS
+          # ==========================================
+          # AI models take 1–5 minutes to load weights into VRAM.
+          # 30 failures * 10s = 5 minutes grace period before Kubernetes kills a booting Pod.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http-api
+            failureThreshold: 30
+            periodSeconds: 10
+
+          # Ensures the model is fully loaded into VRAM before routing inference requests
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http-api
+            periodSeconds: 10
+            failureThreshold: 3
+
+          # Detects hung CUDA kernels or deadlocked inference workers
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http-api
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          # ==========================================
+          # 11. VOLUME MOUNTS (WEIGHTS & SHARED MEMORY)
+          # ==========================================
+          volumeMounts:
+            # Read-only access to the downloaded model weights
+            - name: model-storage
+              mountPath: /models
+              readOnly: true
+            # CRITICAL FOR PYTORCH/NCCL: Prevents Bus Error / shared memory crashes
+            - name: dshm
+              mountPath: /dev/shm
+            - name: tmp-cache
+              mountPath: /tmp
+
+      # ==========================================
+      # 12. VOLUMES (PVC, /dev/shm, SCRATCH)
+      # ==========================================
+      volumes:
+        # PersistentVolumeClaim (fast NVMe storage) so weights persist across Pod restarts
+        - name: model-storage
+          persistentVolumeClaim:
+            claimName: ai-models-nvme-pvc
+
+        # Mounts host RAM into `/dev/shm` (Docker defaults `/dev/shm` to 64MB, crashing PyTorch)
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 8Gi
+
+        - name: tmp-cache
+          emptyDir: {}
