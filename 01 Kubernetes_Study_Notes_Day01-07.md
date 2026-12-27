@@ -337,7 +337,9 @@ flowchart TD
 
 ```text
 STACKED : [API + etcd] [API + etcd] [API + etcd]
+
 EXTERNAL: [API] [API] ---2379---> [etcd]<-2380->[etcd]<-2380->[etcd]
+
 RULE    : 3 members survive 1 loss, 5 survive 2
 ```
 
